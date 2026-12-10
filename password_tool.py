@@ -20,6 +20,10 @@ except Exception:
     nltk = None
     WordNetLemmatizer = None
 
+# zxcvbn 4.5+ raises ValueError for passwords longer than this.
+ZXCVBN_MAX_LENGTH = 72
+
+
 @dataclass
 class StrengthResult:
     password: str
@@ -54,14 +58,34 @@ def shannon_entropy(password: str) -> float:
 def analyze_password(password: str, user_inputs: Optional[Sequence[str]] = None) -> StrengthResult:
     user_inputs = list(user_inputs or [])
     entropy_bits = shannon_entropy(password)
+    if not password:
+        # zxcvbn raises IndexError on an empty string (e.g. GUI "Analyze" with an empty field).
+        return StrengthResult(password=password, score=0, crack_time_display="instant",
+                              feedback="Enter a password to analyse", entropy_bits=0.0)
     if zxcvbn:
-        result = zxcvbn(password, user_inputs=user_inputs)
+        truncated = False
+        try:
+            result = zxcvbn(password, user_inputs=user_inputs)
+        except ValueError:
+            # zxcvbn >= 4.5 refuses passwords longer than ZXCVBN_MAX_LENGTH and
+            # raises instead of scoring them, which crashed both the CLI and GUI.
+            # Score the leading part instead; extra length only adds strength,
+            # so this is a conservative (lower-bound) estimate.
+            truncated = True
+            result = zxcvbn(password[:ZXCVBN_MAX_LENGTH], user_inputs=user_inputs)
         score = result.get("score", 0)
         crack_time_display = result.get("crack_times_display", {}).get("offline_slow_hashing_1e4_per_second", "n/a")
         feedback_parts = result.get("feedback", {})
         warning = feedback_parts.get("warning") or ""
         suggestions = feedback_parts.get("suggestions") or []
-        feedback = ". ".join([warning] + suggestions).strip(" .") or "No feedback"
+        # zxcvbn messages already end with "."; strip it so joining doesn't produce "..".
+        parts = [p.strip().rstrip(".") for p in [warning] + suggestions]
+        feedback = ". ".join(p for p in parts if p) or "No feedback"
+        if truncated:
+            feedback += (
+                f" (only the first {ZXCVBN_MAX_LENGTH} of {len(password)} characters were "
+                "analysed by zxcvbn; the full password is at least this strong)"
+            )
     else:
         # Fallback heuristic if zxcvbn is missing
         char_space = len(set(password))
